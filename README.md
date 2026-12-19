@@ -1,120 +1,189 @@
 # ShopStream Lakehouse
 
-A Databricks lakehouse project that transforms e-commerce orders, customers, and products into sales analytics using Bronze, Silver, and Gold Delta tables.
+**Sales analytics with batch and event ingestion**
 
-**Status: In progress.** The batch pipeline and Gold layer dashboard are implemented. The next phase is streaming order events with Auto Loader and Spark Structured Streaming (`readStream`).
+ShopStream processes historical sales records and simulated order events on Databricks and Delta Lake. Its batch pipeline prepares revenue, category, and customer analytics through Bronze, Silver, and Gold tables. A separate Lakeflow pipeline ingests event files and maintains a daily revenue materialized view.
 
-## Data Flow
+[Sales dashboard](https://dbc-0496d6d7-cd08.cloud.databricks.com/dashboardsv3/01f1fb5338791c61bc8a2fba59c95eb6/published?o=2478764564945084) · [Dashboard PDF](Shopstream%20Lakehouse%20-%20Sales%20Overview%20Dashboard.pdf) · [Getting started](#getting-started)
 
-Three historical CSV files cover six months of orders and customer/product reference data. Future order events will arrive as JSON files every few seconds.
+## Architecture
+
+Both processing paths store their tables in the `shopstream.core` Unity Catalog namespace. Each path retains its own Bronze tables and reporting outputs to preserve the record definitions of its source.
 
 ```mermaid
 flowchart TB
-    subgraph batch["BATCH"]
-        CSV["CSV snapshots"] --> RAW["Raw volume"]
+    subgraph batch["BATCH · HISTORICAL SALES"]
+        CSV["CSV files · raw volume"] -->|COPY INTO| BB["Bronze tables"]
+        BB --> BS["Silver tables"]
+        BS --> BG["Gold tables"]
+        BG --> DASH["Sales dashboard"]
     end
 
-    subgraph streaming["STREAMING · PLANNED"]
-        EVENTS["Order events"] -.-> EVOL["Events volume"]
+    subgraph events["EVENTS · LAKEFLOW"]
+        GEN["Event generator"] --> EV["JSON files · events volume"]
+        EV -->|Auto Loader| PB["pipe_events_bronze"]
+        PB -->|Materialized view| PR["pipe_daily_revenue"]
     end
-
-    subgraph lakehouse["UNITY CATALOG · shopstream.core"]
-        BRONZE["Bronze"] --> SILVER["Silver"] --> GOLD["Gold"]
-    end
-
-    RAW -->|COPY INTO| BRONZE
-    EVOL -.->|Auto Loader · readStream| BRONZE
-    GOLD --> DASH["Sales dashboard"]
 
     classDef default fill:#ffffff,stroke:#cbd5e1,color:#1f2937,stroke-width:1px;
-    classDef planned fill:#ffffff,stroke:#cbd5e1,color:#64748b,stroke-dasharray:4 4;
     classDef output fill:#0f172a,stroke:#0f172a,color:#ffffff;
-    class EVENTS,EVOL planned;
-    class DASH output;
-
-    style batch fill:transparent,stroke:none,color:#475569;
-    style streaming fill:transparent,stroke:none,color:#64748b;
-    style lakehouse fill:#f8fafc,stroke:#e2e8f0,color:#475569;
+    class DASH,PR output;
+    style batch fill:#f8fafc,stroke:#e2e8f0,color:#475569;
+    style events fill:#f8fafc,stroke:#e2e8f0,color:#475569;
     linkStyle default stroke:#94a3b8,stroke-width:1px;
 ```
 
-Solid arrows show the current batch flow; dashed arrows show planned streaming ingestion. Both paths feed the same Bronze orders table and share the downstream Silver and Gold layers.
+| Source | Record key | Time field | Reporting output |
+| --- | --- | --- | --- |
+| Historical order lines | `order_line_id` | `order_ts` | Batch Gold tables and sales dashboard |
+| Generated order events | `event_id` | `event_ts` | Lakeflow daily event revenue view |
 
-## Technology
+The event workflow calculates revenue from its Bronze table. Historical sales and event revenue remain separate analytical outputs.
 
-| Component | Use |
+## Sales Dashboard
+
+The published dashboard reports on the historical batch Gold tables. It covers total revenue, orders, units sold, and purchasing customers, with revenue trends, category revenue and gross margin, and customer lifetime revenue by signup channel.
+
+A customer detail table ranks the top 10 customers by lifetime revenue within the available order history. The repository includes the [dashboard definition](ShopStream%20Sales.lvdash.json) for import into another Databricks workspace.
+
+## Technology Stack
+
+| Component | Application |
 | --- | --- |
-| Databricks SQL notebooks | Batch ingestion, transformations, and aggregations |
+| Python and PySpark | Data generation and streaming ingestion |
+| Databricks SQL | Batch ingestion, data validation, and analytical transformations |
 | Unity Catalog and Volumes | Table namespace and source file storage |
-| Delta Lake | Bronze, Silver, and Gold tables; DML and time travel |
-| Databricks dashboard | Sales reporting from Gold tables |
-| Auto Loader and Structured Streaming | Planned JSON event ingestion with `readStream` |
+| Delta Lake | Transactional tables, row-level DML, and time travel |
+| Auto Loader | Incremental ingestion of JSON files |
+| Lakeflow pipelines (`pyspark.pipelines`) | Declarative streaming tables and materialized views |
+| Lakeflow Jobs | Batch task dependencies and file arrival triggers |
+| Databricks dashboard | Sales reporting and visualization |
 
-## Implemented Batch Pipeline
+## Batch Processing
 
-### 1. Bronze: Ingest Historical Data
+### Bronze: Source Ingestion
 
-Load three CSV files from `/Volumes/shopstream/core/raw/` using `COPY INTO`:
+The three synthetic datasets in [data/](data/) contain customer and product records alongside orders from January–June 2026. `COPY INTO` loads these files from `/Volumes/shopstream/core/raw/` into Delta tables.
 
-| Source file | Bronze table |
+| Source file | Target table |
 | --- | --- |
 | `orders_2026_h1.csv` | `shopstream.core.bronze_orders` |
 | `customers.csv` | `shopstream.core.bronze_customers` |
 | `products.csv` | `shopstream.core.bronze_products` |
 
-The notebook previews raw orders and checks row counts after ingestion.
+`COPY INTO` skips files already loaded into the target by default, providing file-level idempotency across repeated ingestion runs. Silver processing handles duplicate records within the source data.
 
-### 2. Silver: Clean and Standardize
+### Silver: Data Quality and Standardization
+
+The historical order data includes duplicate order lines, non-positive quantities, and inconsistent status casing.
 
 | Table | Transformations |
 | --- | --- |
-| `silver_orders` | Keep the latest row per source `order_line_id`; remove non-positive quantities; standardize IDs and statuses; cast numeric and timestamp fields; calculate line revenue |
-| `silver_customers` | Standardize IDs, names, emails, locations, and signup channels; convert signup dates |
-| `silver_products` | Standardize IDs and categories; cast prices and costs; calculate unit margin |
+| `silver_orders` | Retain the latest row per source `order_line_id`, filter for positive quantities, standardize IDs and statuses, cast numeric/timestamp fields, and calculate line revenue |
+| `silver_customers` | Standardize customer details and convert signup dates |
+| `silver_products` | Standardize product details, cast prices/costs, and calculate unit margin |
 
-Text fields are trimmed, and empty strings become `NULL`. The notebook also demonstrates Delta table history, deletion of cancelled orders, and time travel to version 0.
+String transformations trim whitespace and convert empty strings to `NULL`. The notebook also includes Delta history inspection, deletion of cancelled orders, and a time travel query against the initial table version.
 
-### 3. Gold: Build Analytics Tables
+### Gold: Analytical Tables
 
-All Gold tables use orders with `status = 'completed'`.
+Gold calculations use completed orders.
 
 | Table | Grain | Measures |
 | --- | --- | --- |
 | `gold_daily_revenue` | Order date | Distinct orders, units sold, revenue |
 | `gold_category_performance` | Product category | Distinct orders, units sold, revenue, gross margin |
-| `gold_customer_ltv` | Customer | Lifetime orders and revenue within the available order history |
+| `gold_customer_ltv` | Customer | Lifetime orders and revenue within the available history |
 
-## Gold Layer Dashboard
+## Event Processing
 
-[Open the Gold Layer Sales Dashboard](https://dbc-0496d6d7-cd08.cloud.databricks.com/dashboardsv3/01f1fb5338791c61bc8a2fba59c95eb6/published?o=2478764564945084)
+### Event Feed
 
-The Sales Overview dashboard includes revenue, orders, units sold, purchasing customers, revenue trends, category performance, lifetime revenue by signup channel, and the top 10 customers by lifetime revenue.
+[04_stream_events.ipynb](04_stream_events.ipynb) generates newline-delimited JSON files in `/Volumes/shopstream/core/events/orders_stream/`. The default run produces **60 files of 25 events**, spaced approximately **5 seconds** apart, for 1,500 events over roughly five minutes plus file-writing time.
 
-- [Dashboard PDF](Shopstream%20Lakehouse%20-%20Sales%20Overview%20Dashboard.pdf)
-- [Databricks dashboard definition](ShopStream%20Sales.lvdash.json)
+Each record contains a UUID `event_id`, order/customer/product identifiers, quantity, unit price, status, and a UTC `event_ts`. The generator supplies positive quantities, random prices, and weighted completed/cancelled statuses. It stops after the configured batches; another run adds a new set of events.
 
-## Repository Contents
+This feed represents a file-based application export using synthetic order data.
 
-| File | Purpose |
+### Lakeflow Transformations
+
+The `shopstream_lakeflow` pipeline uses `from pyspark import pipelines as dp` to declare its datasets and dependencies.
+
+| Dataset | Definition | Processing |
+| --- | --- | --- |
+| `pipe_events_bronze` | `@dp.table` + `spark.readStream.format("cloudFiles")` | Ingest JSON files into a Bronze streaming table |
+| `pipe_daily_revenue` | `@dp.materialized_view` + `spark.read.table(...)` | Filter completed events and aggregate event count and revenue by `to_date(event_ts)` |
+
+Lakeflow manages dataset execution order and Auto Loader schema/checkpoint state. Auto Loader resumes from the retained checkpoint and provides exactly-once file-processing semantics when writing to Delta Lake. Business-key deduplication across different source files requires separate rules.
+
+The materialized view calculates revenue as `SUM(quantity * unit_price)`. Its `events` measure counts completed event rows.
+
+### Explicit Checkpointing
+
+[05_streaming_bronze.ipynb](05_streaming_bronze.ipynb) provides a Structured Streaming implementation outside Lakeflow. It configures schema and checkpoint locations, uses `availableNow=True`, and writes available events to `shopstream.core.bronze_orders_stream` before stopping. This implementation uses its own target table and checkpoint.
+
+## Orchestration
+
+| Workload | Execution configuration | Operational status |
+| --- | --- | --- |
+| `shopstream_daily_batch` | Dependent notebook tasks: `bronze_ingestion` → `silver_layer` → `gold_layer`; daily schedule at 01:00 Asia/Makassar | Manual execution verified; schedule paused to limit compute usage |
+| `shopstream_lakeflow` | Triggered pipeline updates on file arrival in the events location | File arrival trigger configured; execution verified |
+
+Each file arrival-triggered update ingests available event files and refreshes the dependent revenue view, then stops after completing the update.
+
+### Workspace Configuration
+
+The repository tracks notebooks and transformation source code. Databricks workspace settings define job tasks, pipeline source selection, and triggers. Recreate these execution settings when deploying to another workspace.
+
+The `.gitignore` excludes workspace job and pipeline configuration exports:
+
+```gitignore
+*.dbjob.json
+*.dbpipeline.json
+```
+
+## Repository Structure
+
+| Path | Contents |
 | --- | --- |
-| [01_bronze_batch_ingestion.ipynb](01_bronze_batch_ingestion.ipynb) | Preview CSV files, ingest Bronze tables, and check row counts |
-| [02_silver_layer.ipynb](02_silver_layer.ipynb) | Inspect data quality, build Silver tables, and demonstrate Delta DML and time travel |
-| [03_gold_layer.ipynb](03_gold_layer.ipynb) | Build daily revenue, category performance, and customer lifetime revenue tables |
-| [ShopStream Sales.lvdash.json](ShopStream%20Sales.lvdash.json) | Exported Databricks dashboard definition |
-| [Shopstream Lakehouse - Sales Overview Dashboard.pdf](Shopstream%20Lakehouse%20-%20Sales%20Overview%20Dashboard.pdf) | PDF export of the Sales Overview dashboard |
+| [data/](data/) | Historical customer, product, and order CSV files |
+| [script/generate_seed_data.py](script/generate_seed_data.py) | Reproducible historical dataset generator |
+| [script/stream_events_notebook.py](script/stream_events_notebook.py) | Databricks source version of the event generator |
+| [01_bronze_batch_ingestion.ipynb](01_bronze_batch_ingestion.ipynb) | Batch ingestion and row count checks |
+| [02_silver_layer.ipynb](02_silver_layer.ipynb) | Data quality transformations, Delta DML, and time travel |
+| [03_gold_layer.ipynb](03_gold_layer.ipynb) | Revenue, category, and customer analytical tables |
+| [04_stream_events.ipynb](04_stream_events.ipynb) | Synthetic event file generation |
+| [05_streaming_bronze.ipynb](05_streaming_bronze.ipynb) | Auto Loader ingestion with explicit checkpointing |
+| [shopstream_lakeflow/transformations/pipe_events_bronze.py](shopstream_lakeflow/transformations/pipe_events_bronze.py) | Lakeflow Bronze streaming table |
+| [shopstream_lakeflow/transformations/pipe_daily_revenue.py](shopstream_lakeflow/transformations/pipe_daily_revenue.py) | Lakeflow daily revenue materialized view |
+| [.gitignore](.gitignore) | Git exclusions for workspace configuration exports |
 
-## Run the Batch Pipeline
+## Getting Started
 
-1. Import the three notebooks into a Databricks workspace with SQL compute and access to Unity Catalog.
-2. Create or use the `shopstream` catalog, `core` schema, and `raw` volume.
-3. Upload `orders_2026_h1.csv`, `customers.csv`, and `products.csv` to `/Volumes/shopstream/core/raw/`. Source CSV files are not included in this repository.
-4. Run notebooks in order: `01_bronze_batch_ingestion` → `02_silver_layer` → `03_gold_layer`.
-5. Import the dashboard definition and connect it to the Gold tables, or use the published dashboard link above.
+Use a Databricks workspace with Unity Catalog access and compute for SQL notebooks and Lakeflow pipelines.
 
-## Next Phase: Streaming Order Events
+### Batch Analytics
 
-- [ ] Land live order events as JSON files in an events volume.
-- [ ] Use Auto Loader through `spark.readStream` to incrementally ingest events into Bronze.
-- [ ] Configure schema tracking and checkpoints for the streaming ingestion.
-- [ ] Extend the Silver and Gold processing to include incoming events.
-- [ ] Validate the combined batch and streaming flow through the sales dashboard.
+1. Import or clone the repository into the workspace.
+2. Create the `shopstream` catalog, `core` schema, and `raw` volume.
+3. Upload the three CSV files from `data/` to `/Volumes/shopstream/core/raw/`.
+4. Run notebooks `01` → `02` → `03`, or configure the dependent notebook tasks listed under Orchestration.
+5. Import `ShopStream Sales.lvdash.json` and select the Gold tables and an appropriate SQL warehouse.
+
+### Event Pipeline
+
+1. Create the `events` volume under `shopstream.core` and the `orders_stream/` directory.
+2. Create a Lakeflow pipeline named `shopstream_lakeflow` with `shopstream.core` as its target namespace.
+3. Add both Python files from `shopstream_lakeflow/transformations/` as pipeline source files.
+4. Configure triggered execution with an **On file arrival** trigger monitoring `/Volumes/shopstream/core/events/orders_stream/`.
+5. Run `04_stream_events.ipynb`, then inspect `pipe_events_bronze` and `pipe_daily_revenue` in the pipeline graph or Catalog Explorer.
+
+For the explicit checkpointing implementation, run notebook `05` after generating events and inspect `bronze_orders_stream`.
+
+## References
+
+- [Databricks: COPY INTO](https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/copy-into/)
+- [Databricks: Auto Loader](https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader)
+- [Databricks: Pipeline execution modes](https://docs.databricks.com/aws/en/ldp/concepts/pipeline-mode)
+
+**Acknowledgments:** Based on DataVidhya course material, with adaptations for Unity Catalog Volumes and the `pyspark.pipelines` API.
