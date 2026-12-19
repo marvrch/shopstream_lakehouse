@@ -6,46 +6,39 @@ A Databricks lakehouse project that transforms e-commerce orders, customers, and
 
 ## Data Flow
 
-The design brings historical CSV files and future live order events into the same governed lakehouse. The streaming branch below is planned.
+Three historical CSV files cover six months of orders and customer/product reference data. Future order events will arrive as JSON files every few seconds.
 
 ```mermaid
 flowchart TB
-    subgraph batch["Batch ingestion - implemented"]
-        CSV["Historical CSVs: 3 files, 6 months of orders"]
-        RAW["Raw volume"]
-        CSV --> RAW
+    subgraph batch["BATCH"]
+        CSV["CSV snapshots"] --> RAW["Raw volume"]
     end
 
-    subgraph streaming["Streaming ingestion - planned"]
-        EVENTS["Live order events: JSON every few seconds"]
-        EVOL["Events volume"]
-        AUTO["Auto Loader with readStream"]
-        EVENTS -.-> EVOL
-        EVOL -.-> AUTO
+    subgraph streaming["STREAMING · PLANNED"]
+        EVENTS["Order events"] -.-> EVOL["Events volume"]
     end
 
-    subgraph lakehouse["Shared lakehouse: shopstream.core"]
-        BRONZE["Bronze Delta tables"]
-        SILVER["Silver Delta tables"]
-        GOLD["Gold analytics tables"]
-        BRONZE --> SILVER --> GOLD
+    subgraph lakehouse["UNITY CATALOG · shopstream.core"]
+        BRONZE["Bronze"] --> SILVER["Silver"] --> GOLD["Gold"]
     end
 
     RAW -->|COPY INTO| BRONZE
-    AUTO -.->|Planned: same Bronze orders table| BRONZE
+    EVOL -.->|Auto Loader · readStream| BRONZE
     GOLD --> DASH["Sales dashboard"]
 
-    classDef source fill:#f3f4f6,stroke:#374151,color:#111827;
-    classDef layer fill:#eff6ff,stroke:#2563eb,color:#1e40af;
-    classDef gold fill:#dcfce7,stroke:#16a34a,color:#14532d;
-    classDef planned fill:#fff7ed,stroke:#ea580c,color:#9a3412,stroke-dasharray:5 5;
-    class CSV,RAW source;
-    class BRONZE,SILVER layer;
-    class GOLD,DASH gold;
-    class EVENTS,EVOL,AUTO planned;
+    classDef default fill:#ffffff,stroke:#cbd5e1,color:#1f2937,stroke-width:1px;
+    classDef planned fill:#ffffff,stroke:#cbd5e1,color:#64748b,stroke-dasharray:4 4;
+    classDef output fill:#0f172a,stroke:#0f172a,color:#ffffff;
+    class EVENTS,EVOL planned;
+    class DASH output;
+
+    style batch fill:transparent,stroke:none,color:#475569;
+    style streaming fill:transparent,stroke:none,color:#64748b;
+    style lakehouse fill:#f8fafc,stroke:#e2e8f0,color:#475569;
+    linkStyle default stroke:#94a3b8,stroke-width:1px;
 ```
 
-Solid arrows show the implemented batch flow. Dashed arrows show the planned streaming flow. Both ingestion paths are intended to share the catalog, Bronze orders table, and downstream Silver and Gold layers.
+Solid arrows show the current batch flow; dashed arrows show planned streaming ingestion. Both paths feed the same Bronze orders table and share the downstream Silver and Gold layers.
 
 ## Technology
 
